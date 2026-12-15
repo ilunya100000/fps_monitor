@@ -24,9 +24,9 @@ fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 const SETTINGS: &str = if cfg!(feature = "lite") {
-    "lite-settings"
+    "lite-settings-03"
 } else {
-    "settings"
+    "settings-03"
 };
 const CUT: i32 = if cfg!(feature = "lite") { 156 } else { 0 };
 const BG: u32 = 0x211912;
@@ -113,6 +113,7 @@ struct App {
     pin: bool,
     pm: bool,
     values: [String; 16],
+    extra: [String; 3],
     hist: VecDeque<f64>,
     cfg: [usize; 8],
     log: Option<fs::File>,
@@ -212,6 +213,7 @@ impl App {
             }
             !q.is_empty()
         });
+        self.extra.fill("—".into());
         self.values.fill("—".into());
         let mut fps = 0.;
         if let Some(q) = self
@@ -224,6 +226,7 @@ impl App {
             a.clear();
             a.extend(q.iter().map(|x| x.1));
             let mut s = super::stats(a);
+            self.extra[0] = format!("{:.0}", s[0]);
             let now = Instant::now();
             let (count, sum) = q
                 .iter()
@@ -248,6 +251,14 @@ impl App {
             self.hw.clear()
         }
         let off = self.gpu();
+        if let Some(v) = self
+            .hw
+            .get(off + 7)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+        {
+            self.extra[2] = format!("{v:.3}")
+        }
         for i in 0..10 {
             if let Some(s) = self.hw.get(if i < 4 { i } else { off + 1 + i - 4 }) {
                 if let Ok(n) = s.parse::<f64>() {
@@ -260,6 +271,7 @@ impl App {
         let mut m: MEMORYSTATUSEX = zeroed();
         m.dwLength = size_of_val(&m) as _;
         if GlobalMemoryStatusEx(&mut m) != 0 {
+            self.extra[1] = format!("{:.1}", m.ullTotalPhys as f64 / 1073741824.);
             self.values[15] = format!(
                 "{:.1}",
                 (m.ullTotalPhys - m.ullAvailPhys) as f64 / 1073741824.
@@ -291,10 +303,7 @@ impl App {
         }
     }
     fn gpu(&self) -> usize {
-        4 + 7 * (self.cfg[5] % ((self.hw.len().saturating_sub(4) / 7).max(1)))
-    }
-    fn rows(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..16).filter(|i| self.cfg[0] & (1 << i) != 0)
+        4 + 8 * (self.cfg[5] % ((self.hw.len().saturating_sub(4) / 8).max(1)))
     }
     unsafe fn place(&self) {
         if self.cfg[1] == 0 {
@@ -318,8 +327,9 @@ impl App {
         );
         let r = mi.rcMonitor;
         let z = self.cfg[3] as i32;
-        let b = 12 * z;
-        let h = 16 + (z + 6) * self.rows().count() as i32 + 44 * self.cfg[4] as i32;
+        let (rows, cols) = super::grid(self.cfg[0]);
+        let b = (4 + 5 * cols as i32).max(12) * z + 16;
+        let h = 16 + (z + 9) * rows as i32 + 44 * self.cfg[4] as i32;
         let a = self.cfg[2];
         let x = match a % 3 {
             0 => r.left + 16,
@@ -368,7 +378,7 @@ impl App {
                 }
                 self.pin = !self.pin && self.pid != 0
             }
-            21 => c[5] = (c[5] + 1) % ((self.hw.len().saturating_sub(4) / 7).max(1)),
+            21 => c[5] = (c[5] + 1) % ((self.hw.len().saturating_sub(4) / 8).max(1)),
             22 => c[6] ^= 1,
             23 => c[7] = if c[7] >= 100 { 70 } else { c[7] + 10 },
             24 => {
@@ -457,11 +467,52 @@ impl App {
         let c = self.cfg;
         if win == self.hud {
             let z = c[3] as i32;
-            let mut y = 6;
-            for i in self.rows() {
-                label(d, 10, y, z, WHITE, NAMES[i]);
-                label(d, 7 * z, y, z, self.color(i), &self.values[i]);
-                y += z + 6
+            let mut y = 7;
+            for (title, accent, fields) in super::GROUPS {
+                let mut col = 0;
+                for &(slot, bit, unit) in fields {
+                    if c[0] & (1 << bit) == 0 {
+                        continue;
+                    }
+                    if col == 0 {
+                        if y > 7 {
+                            rect(d, 10, y - 2, r.right - 20, 1, CARD)
+                        }
+                        rect(d, 0, y + 3, 3, z, accent);
+                        label(d, 12, y, z, accent, title);
+                    }
+                    let value = if slot < 16 {
+                        &self.values[slot]
+                    } else {
+                        &self.extra[slot - 16]
+                    };
+                    let value = match (slot, value.parse::<f64>()) {
+                        (13, Ok(v)) => format!("{:.1}", v / 1024.),
+                        (1 | 15 | 17 | 18, _) => value.clone(),
+                        (_, Ok(v)) => format!("{v:.0}"),
+                        _ => value.clone(),
+                    };
+                    let color = if matches!(slot, 6 | 10) && self.color(slot) == RED {
+                        RED
+                    } else if slot == 1 {
+                        0x629FFF
+                    } else if slot == 2 {
+                        MINT
+                    } else if slot == 0 && value.parse::<u32>().is_ok_and(|n| n < 30) {
+                        RED
+                    } else {
+                        WHITE
+                    };
+                    let x = (7 + 5 * col) * z;
+                    SetTextAlign(d, TA_RIGHT);
+                    label(d, x, y, z, color, &value);
+                    SetTextAlign(d, TA_LEFT);
+                    label(d, x + 4, y + z / 3, z * 3 / 5, DIM, unit);
+                    col += 1;
+                }
+                if col > 0 {
+                    y += z + 9
+                }
             }
             if c[4] > 0 {
                 self.graph(d, 8, y, r.right - 16)
@@ -623,9 +674,9 @@ pub unsafe fn run() {
         0,
         class.as_ptr(),
         w(if CUT > 0 {
-            "Pulse Lite"
+            "Pulse Lite 0.3"
         } else {
-            "Pulse   /   Мониторинг"
+            "Pulse Full 0.3   /   Мониторинг"
         })
         .as_ptr(),
         style,
@@ -674,16 +725,7 @@ pub unsafe fn run() {
         );
         return;
     }
-    let mut cfg = [
-        (1 << 0) | (1 << 1) | (1 << 5) | (1 << 6) | (1 << 9) | (1 << 10) | (1 << 15),
-        1,
-        0,
-        18,
-        1,
-        0,
-        0,
-        90,
-    ];
+    let mut cfg = [0xAEFF, 1, 0, 18, 0, 0, 0, 90];
     if let Ok(s) = fs::read_to_string(dir.join(SETTINGS)) {
         let v: Vec<usize> = s
             .split_whitespace()
@@ -720,6 +762,7 @@ pub unsafe fn run() {
         pin: false,
         pm: false,
         values: Default::default(),
+        extra: Default::default(),
         hist: VecDeque::new(),
         cfg,
         log: None,

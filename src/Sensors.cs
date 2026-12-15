@@ -17,7 +17,7 @@ class Sensors {
             result=avg ? result+value : count==0 ? value : Math.Max(result,value);
             count++;
         }
-        return count==0 ? "-" : (avg?result/count:result).ToString("0.0",CultureInfo.InvariantCulture);
+        return count==0 ? "-" : (avg?result/count:result).ToString(type==SensorType.Voltage?"0.000":"0.0",CultureInfo.InvariantCulture);
     }
     static void Main() {
         Console.OutputEncoding=new UTF8Encoding(false);
@@ -37,7 +37,7 @@ class Sensors {
                             if(temp=="-") temp=Read(s,SensorType.Temperature,"Core");
                             cpu=string.Join("|",Read(s,SensorType.Load,"CPU Total"),temp,Read(s,SensorType.Clock,"Core",true),Read(s,SensorType.Power,"CPU Package|Package"));
                         } else if(h.HardwareType.ToString().StartsWith("Gpu")){
-                            line.Append('|').Append(string.Join("|",h.Name.Replace('|',' '),Read(s,SensorType.Load,"GPU Core|D3D 3D"),Read(s,SensorType.Temperature,"GPU Core|GPU Temperature"),Read(s,SensorType.Clock,"GPU Core"),Read(s,SensorType.Power,"GPU Package|GPU Board|GPU Power|GPU Total|GPU Board Power"),Read(s,SensorType.SmallData,"GPU Memory Used|D3D Dedicated Memory Used|GPU Dedicated Memory Used"),Read(s,SensorType.Fan,"*")));
+                            line.Append('|').Append(string.Join("|",h.Name.Replace('|',' '),Read(s,SensorType.Load,"GPU Core|D3D 3D"),Read(s,SensorType.Temperature,"GPU Core|GPU Temperature"),Read(s,SensorType.Clock,"GPU Core"),Read(s,SensorType.Power,"GPU Package|GPU Board|GPU Power|GPU Total|GPU Board Power"),Read(s,SensorType.SmallData,"GPU Memory Used|D3D Dedicated Memory Used|GPU Dedicated Memory Used"),Read(s,SensorType.Fan,"*"),Read(s,SensorType.Voltage,"GPU Core|GPU Core Voltage|GPU Voltage")));
                         }
                     } catch(Exception ex) { if(!reported){ Console.Error.WriteLine(ex);reported=true;} }
                 }

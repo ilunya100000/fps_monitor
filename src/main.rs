@@ -72,3 +72,60 @@ fn percentiles() {
         );
     }
 }
+
+// Value slot, controlling card, compact suffix.
+const GROUPS: [(&str, u32, &[(usize, usize, &str)]); 4] = [
+    (
+        "FPS",
+        0xF8F8F8,
+        &[
+            (0, 0, "fps"),
+            (1, 1, "ms"),
+            (3, 3, "min"),
+            (16, 0, "avg"),
+            (4, 4, "max"),
+            (2, 2, "1%"),
+        ],
+    ),
+    (
+        "GPU",
+        0x87EB53,
+        &[
+            (9, 9, "%"),
+            (10, 10, "°C"),
+            (11, 11, "MHz"),
+            (18, 11, "V"),
+            (13, 13, "GB"),
+            (12, 12, "W"),
+            (14, 14, "rpm"),
+        ],
+    ),
+    (
+        "CPU",
+        0xFFBD61,
+        &[(5, 5, "%"), (6, 6, "°C"), (7, 7, "MHz"), (8, 8, "W")],
+    ),
+    ("RAM", 0xF7AFAE, &[(15, 15, "GB"), (17, 15, "total")]),
+];
+fn grid(mask: usize) -> (usize, usize) {
+    let mut rows = 0;
+    let mut cols = 0;
+    for (_, _, fields) in GROUPS {
+        let count = fields
+            .iter()
+            .filter(|(_, bit, _)| mask & (1 << bit) != 0)
+            .count();
+        if count > 0 {
+            rows += 1;
+            cols = cols.max(count)
+        }
+    }
+    (rows, cols)
+}
+#[test]
+fn layouts() {
+    assert_eq!(grid(0xffff), (4, 7));
+    assert_eq!(grid(0x801f), (2, 6));
+    assert_eq!(grid(0), (0, 0));
+    assert_eq!(grid(1 << 6), (1, 1));
+}
