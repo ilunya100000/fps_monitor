@@ -7,7 +7,11 @@ use std::{
     path::PathBuf,
     process::*,
     ptr::*,
-    sync::mpsc::*,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc::*,
+        Arc,
+    },
     time::*,
 };
 use windows_sys::Win32::{
@@ -19,6 +23,12 @@ use windows_sys::Win32::{
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
+const SETTINGS: &str = if cfg!(feature = "lite") {
+    "lite-settings"
+} else {
+    "settings"
+};
+const CUT: i32 = if cfg!(feature = "lite") { 156 } else { 0 };
 const BG: u32 = 0x211912;
 const CARD: u32 = 0x34291f;
 const WHITE: u32 = 0xfaf6ef;
@@ -44,7 +54,8 @@ const NAMES: [&str; 16] = [
     "RAM · ГБ",
 ];
 unsafe fn rect(dc: HDC, x: i32, y: i32, b: i32, h: i32, c: u32) {
-    let brush = CreateSolidBrush(c);
+    let brush = GetStockObject(DC_BRUSH);
+    SetDCBrushColor(dc, c);
     FillRect(
         dc,
         &RECT {
@@ -55,7 +66,6 @@ unsafe fn rect(dc: HDC, x: i32, y: i32, b: i32, h: i32, c: u32) {
         },
         brush,
     );
-    DeleteObject(brush);
 }
 unsafe fn label(dc: HDC, x: i32, y: i32, size: i32, c: u32, s: &str) {
     let f = CreateFontW(
@@ -82,12 +92,19 @@ unsafe fn label(dc: HDC, x: i32, y: i32, size: i32, c: u32, s: &str) {
     SelectObject(dc, old);
     DeleteObject(f);
 }
-type Streams = HashMap<(u32, String), VecDeque<(Instant, f64)>>;
+enum Event {
+    Frame(u32, u64, f64),
+    Sensors(String),
+    Stopped,
+}
+type Streams = HashMap<u64, VecDeque<(Instant, f64)>>;
 struct App {
     panel: HWND,
     hud: HWND,
     dir: PathBuf,
-    rx: Receiver<(bool, Instant, String)>,
+    rx: Receiver<(Instant, Event)>,
+    target: Arc<AtomicU32>,
+    scratch: Vec<f64>,
     children: Vec<Child>,
     data: Streams,
     hw: Vec<String>,
@@ -107,7 +124,7 @@ impl App {
         &mut self,
         pm: bool,
         mut cmd: Command,
-        tx: Sender<(bool, Instant, String)>,
+        tx: SyncSender<(Instant, Event)>,
         tmp: &PathBuf,
     ) {
         cmd.current_dir(tmp)
@@ -121,6 +138,7 @@ impl App {
         if let Ok(mut p) = cmd.spawn() {
             let out = p.stdout.take().unwrap();
             self.children.push(p);
+            let target = self.target.clone();
             std::thread::spawn(move || {
                 let mut stream = BufReader::new(out);
                 let mut buf = vec![];
@@ -128,19 +146,33 @@ impl App {
                     if n == 0 {
                         break;
                     }
-                    if tx
-                        .send((
-                            pm,
-                            Instant::now(),
-                            String::from_utf8_lossy(&buf).trim().into(),
-                        ))
+                    let line = String::from_utf8_lossy(&buf);
+                    if pm {
+                        let pid = target.load(Ordering::Relaxed);
+                        if let Some((chain, v)) = super::parse(&line, pid) {
+                            if tx
+                                .send((Instant::now(), Event::Frame(pid, chain, v)))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    } else if tx
+                        .send((Instant::now(), Event::Sensors(line.trim().into())))
                         .is_err()
                     {
                         return;
                     }
                     buf.clear();
                 }
-                let _ = tx.send((pm, Instant::now(), String::new()));
+                let _ = tx.send((
+                    Instant::now(),
+                    if pm {
+                        Event::Stopped
+                    } else {
+                        Event::Sensors(String::new())
+                    },
+                ));
             });
         }
     }
@@ -151,15 +183,27 @@ impl App {
             self.pid = p;
             self.hist.clear()
         }
-        while let Ok((pm, t, s)) = self.rx.try_recv() {
-            if pm {
-                self.pm = !s.is_empty();
-                if let Some((pid, k, v)) = super::parse(&s) {
-                    self.data.entry((pid, k)).or_default().push_back((t, v))
+        if self.target.swap(self.pid, Ordering::Relaxed) != self.pid {
+            self.data.clear()
+        }
+        for (t, event) in self.rx.try_iter().take(4096) {
+            match event {
+                Event::Stopped => self.pm = false,
+                Event::Frame(pid, key, v) if pid == self.pid => {
+                    self.pm = true;
+                    if self.data.len() < 8 || self.data.contains_key(&key) {
+                        let q = self.data.entry(key).or_default();
+                        if q.len() == 8192 {
+                            q.pop_front();
+                        }
+                        q.push_back((t, v));
+                    }
                 }
-            } else {
-                self.hw = s.split('|').map(String::from).collect();
-                self.last = t
+                Event::Sensors(s) => {
+                    self.hw = s.split('|').map(String::from).collect();
+                    self.last = t
+                }
+                _ => (),
             }
         }
         self.data.retain(|_, q| {
@@ -172,21 +216,22 @@ impl App {
         let mut fps = 0.;
         if let Some(q) = self
             .data
-            .iter()
-            .filter(|((pid, _), q)| {
-                *pid == self.pid && q.back().unwrap().0.elapsed().as_millis() < 1500
-            })
-            .map(|(_, q)| q)
+            .values()
+            .filter(|q| q.back().unwrap().0.elapsed().as_millis() < 1500)
             .max_by_key(|q| q.len())
         {
-            let mut a: Vec<_> = q.iter().map(|x| x.1).collect();
-            let mut s = super::stats(&mut a);
-            let recent: Vec<_> = q
+            let a = &mut self.scratch;
+            a.clear();
+            a.extend(q.iter().map(|x| x.1));
+            let mut s = super::stats(a);
+            let now = Instant::now();
+            let (count, sum) = q
                 .iter()
-                .filter(|x| x.0.elapsed().as_millis() < 1000)
-                .collect();
-            if !recent.is_empty() {
-                s[0] = 1000. * recent.len() as f64 / recent.iter().map(|x| x.1).sum::<f64>()
+                .rev()
+                .take_while(|x| now.duration_since(x.0).as_millis() < 1000)
+                .fold((0usize, 0.), |(n, sum), x| (n + 1, sum + x.1));
+            if count > 0 {
+                s[0] = 1000. * count as f64 / sum
             }
             fps = s[0];
             for i in 0..5 {
@@ -238,8 +283,12 @@ impl App {
             }
         }
         self.place();
-        InvalidateRect(self.panel, null(), 0);
-        InvalidateRect(self.hud, null(), 0);
+        if IsIconic(self.panel) == 0 {
+            InvalidateRect(self.panel, null(), 0);
+        }
+        if self.cfg[1] != 0 {
+            InvalidateRect(self.hud, null(), 0);
+        }
     }
     fn gpu(&self) -> usize {
         4 + 7 * (self.cfg[5] % ((self.hw.len().saturating_sub(4) / 7).max(1)))
@@ -249,7 +298,9 @@ impl App {
     }
     unsafe fn place(&self) {
         if self.cfg[1] == 0 {
-            ShowWindow(self.hud, SW_HIDE);
+            if IsWindowVisible(self.hud) != 0 {
+                ShowWindow(self.hud, SW_HIDE);
+            }
             return;
         }
         let mut mi: MONITORINFO = zeroed();
@@ -276,6 +327,13 @@ impl App {
             _ => r.right - b - 16,
         };
         let y = if a < 3 { r.top + 16 } else { r.bottom - h - 16 };
+        let mut prev: RECT = zeroed();
+        if IsWindowVisible(self.hud) != 0
+            && GetWindowRect(self.hud, &mut prev) != 0
+            && (prev.left, prev.top, prev.right, prev.bottom) == (x, y, x + b, y + h)
+        {
+            return;
+        }
         SetWindowPos(
             self.hud,
             HWND_TOPMOST,
@@ -287,6 +345,11 @@ impl App {
         );
     }
     unsafe fn action(&mut self, i: usize) {
+        if cfg!(feature = "lite") && matches!(i, 5..=14 | 21) {
+            self.status = "Lite · только FPS и RAM".into();
+            InvalidateRect(self.panel, null(), 0);
+            return;
+        }
         let c = &mut self.cfg;
         match i {
             0..=15 => c[0] ^= 1 << i,
@@ -335,14 +398,15 @@ impl App {
         if c[0] == 0 && c[4] == 0 {
             c[0] = 1
         }
-        let _ = fs::write(
-            self.dir.join("settings"),
-            c.map(|n| n.to_string()).join(" "),
-        );
+        let _ = fs::write(self.dir.join(SETTINGS), c.map(|n| n.to_string()).join(" "));
         SetLayeredWindowAttributes(self.hud, 0, (c[7] * 255 / 100) as u8, LWA_ALPHA);
         self.place();
-        InvalidateRect(self.panel, null(), 0);
-        InvalidateRect(self.hud, null(), 0);
+        if IsIconic(self.panel) == 0 {
+            InvalidateRect(self.panel, null(), 0);
+        }
+        if self.cfg[1] != 0 {
+            InvalidateRect(self.hud, null(), 0);
+        }
     }
     fn color(&self, i: usize) -> u32 {
         if matches!(i, 6 | 10) && self.values[i].parse::<f64>().unwrap_or_default() >= 90. {
@@ -366,12 +430,28 @@ impl App {
         }
     }
     unsafe fn draw(&mut self, win: HWND) {
+        if IsIconic(win) != 0 {
+            ValidateRect(win, null());
+            return;
+        }
         let mut ps = zeroed();
         let out = BeginPaint(win, &mut ps);
         let mut r = zeroed();
         GetClientRect(win, &mut r);
         let d = CreateCompatibleDC(out);
-        let bmp = CreateCompatibleBitmap(out, r.right, r.bottom);
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = r.right;
+        info.bmiHeader.biHeight = -r.bottom;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits = null_mut();
+        let bmp = CreateDIBSection(out, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bmp.is_null() {
+            DeleteDC(d);
+            EndPaint(win, &ps);
+            return;
+        }
         let old = SelectObject(d, bmp);
         rect(d, 0, 0, r.right, r.bottom, BG);
         let c = self.cfg;
@@ -406,14 +486,19 @@ impl App {
                     if self.hw.len() >= 4 {
                         "Датчики подключены"
                     } else {
-                        "Нет датчиков"
+                        if cfg!(feature = "lite") {
+                            "Lite · FPS + RAM"
+                        } else {
+                            "Нет датчиков"
+                        }
                     }
                 ),
             );
             self.graph(d, 20, 52, 640);
-            for i in 0..16 {
-                let x = 20 + (i % 4) as i32 * 162;
-                let y = 108 + (i / 4) as i32 * 66;
+            for pos in 0..if CUT > 0 { 6usize } else { 16usize } {
+                let i = if CUT > 0 && pos == 5 { 15 } else { pos };
+                let x = 20 + (pos % 4) as i32 * 162;
+                let y = 108 + (pos / 4) as i32 * 66;
                 rect(d, x, y, 154, 58, CARD);
                 let on = c[0] & (1 << i) != 0;
                 if on {
@@ -426,13 +511,15 @@ impl App {
             label(
                 d,
                 20,
-                373,
+                373 - if CUT > 0 { 132 } else { 0 },
                 15,
                 DIM,
                 "Нажмите на показатель, чтобы добавить его в оверлей или убрать.",
             );
             let gpu = self.hw.get(self.gpu()).map(String::as_str).unwrap_or("");
-            label(d, 20, 397, 15, WHITE, &format!("GPU   {}", gpu));
+            if CUT == 0 {
+                label(d, 20, 397, 15, WHITE, &format!("GPU   {}", gpu));
+            }
             let opts = [
                 format!("F8   Оверлей {}", if c[1] > 0 { "вкл" } else { "выкл" }),
                 format!(
@@ -471,8 +558,12 @@ impl App {
                 "Открыть папку".into(),
             ];
             for (j, s) in opts.iter().enumerate() {
-                let x = 20 + (j % 4) as i32 * 162;
-                let y = 430 + (j / 4) as i32 * 49;
+                if CUT > 0 && j == 5 {
+                    continue;
+                }
+                let pos = if CUT > 0 && j > 5 { j - 1 } else { j };
+                let x = 20 + (pos % 4) as i32 * 162;
+                let y = 430 - CUT + (pos / 4) as i32 * 49;
                 rect(d, x, y, 154, 41, CARD);
                 label(
                     d,
@@ -484,11 +575,11 @@ impl App {
                 );
                 self.buttons.push((x, y, 154, 41, 16 + j));
             }
-            label(d, 345, 539, 14, DIM, &self.status);
+            label(d, 345, 539 - CUT, 14, DIM, &self.status);
             label(
                 d,
                 20,
-                585,
+                585 - CUT,
                 15,
                 DIM,
                 "Ctrl + Alt + F8–F11   •   Закрепите игру, пока её окно активно.",
@@ -525,13 +616,18 @@ pub unsafe fn run() {
         left: 0,
         top: 0,
         right: 680,
-        bottom: 620,
+        bottom: 620 - CUT,
     };
     AdjustWindowRect(&mut r, style, 0);
     let panel = CreateWindowExW(
         0,
         class.as_ptr(),
-        w("Pulse   /   Мониторинг").as_ptr(),
+        w(if CUT > 0 {
+            "Pulse Lite"
+        } else {
+            "Pulse   /   Мониторинг"
+        })
+        .as_ptr(),
         style,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -588,7 +684,7 @@ pub unsafe fn run() {
         0,
         90,
     ];
-    if let Ok(s) = fs::read_to_string(dir.join("settings")) {
+    if let Ok(s) = fs::read_to_string(dir.join(SETTINGS)) {
         let v: Vec<usize> = s
             .split_whitespace()
             .filter_map(|x| x.parse().ok())
@@ -602,12 +698,20 @@ pub unsafe fn run() {
             cfg.copy_from_slice(&v)
         }
     }
-    let (tx, rx) = channel();
+    let (tx, rx) = sync_channel(2048);
+    if cfg!(feature = "lite") {
+        cfg[0] &= 0x801f;
+        if cfg[0] == 0 {
+            cfg[0] = 1
+        }
+    }
     let mut app = App {
         panel,
         hud,
         dir,
         rx,
+        target: Arc::new(AtomicU32::new(0)),
+        scratch: Vec::new(),
         children: vec![],
         data: HashMap::new(),
         hw: vec![],
@@ -643,21 +747,14 @@ pub unsafe fn run() {
         "--output_stdout",
         "--v1_metrics",
         "--no_console_stats",
+        "--no_track_gpu",
+        "--no_track_input",
         "--session_name",
         &session,
     ]);
     app.start(true, cmd, tx.clone(), &tmp);
-    let mut cmd = Command::new(
-        PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-    );
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        include_str!("sensors.ps1"),
-    ]);
-    app.start(false, cmd, tx, &tmp);
+    #[cfg(not(feature = "lite"))]
+    app.start(false, Command::new(tmp.join("Sensors.exe")), tx, &tmp);
     for (i, k) in [16, 17, 20, 24].iter().enumerate() {
         if RegisterHotKey(
             panel,
