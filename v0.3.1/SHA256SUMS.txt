@@ -1,0 +1,2 @@
+6b5d4ce690050a222c282bef9fae17156bc53f52349a3f4defe48f1fc9b6c714  Pulse-Full-0.3.1.exe
+fa15a804e9998f60cb7911b49fd8d91ad7d4dc8e145d3db28af39b777ccd7716  Pulse-Lite-0.3.1.exe
