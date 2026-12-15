@@ -1,0 +1,24 @@
+name: Attach verified Pulse builds
+on:
+  push:
+    branches: [downloads]
+    paths: ['.github/workflows/assets.yml']
+permissions:
+  contents: write
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2aab368cf1ba16f486c379c7847bb2cd606d228f
+          persist-credentials: false
+      - name: Verify and attach the five Windows binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for tag in v0.3.0 v0.2.0 v0.1.0; do
+            (cd "$tag" && sha256sum -c SHA256SUMS.txt)
+            gh release upload "$tag" "$tag"/*.exe "$tag"/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY"
+          done
