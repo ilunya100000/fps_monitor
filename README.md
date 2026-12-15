@@ -42,6 +42,8 @@ csc /optimize+ /platform:x64 /r:lib\LibreHardwareMonitorLib.dll /out:lib\Sensors
 ```
 
 ## History
+ 
+* 0.3.1 detects ETW access denial and offers an optional Windows UAC relaunch. Use «Сменить процесс» to cycle through processes emitting frames, then Ctrl + Alt + F10 to resume foreground tracking. Check %LOCALAPPDATA%\PulseMonitor\frames.err before restarting.
 
 * 0.3.0 groups metrics into aligned FPS, GPU, CPU and RAM rows with compact units and optional graph.
 * 0.2.0 introduced Lite, bounded capture queues and a compiled sensor helper.

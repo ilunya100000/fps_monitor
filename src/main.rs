@@ -129,3 +129,33 @@ fn layouts() {
     assert_eq!(grid(0), (0, 0));
     assert_eq!(grid(1 << 6), (1, 1));
 }
+
+fn denied(bytes: &[u8]) -> bool {
+    let text = if bytes.starts_with(&[255, 254]) || bytes.get(1) == Some(&0) {
+        String::from_utf16_lossy(
+            &bytes
+                .chunks_exact(2)
+                .map(|a| u16::from_le_bytes([a[0], a[1]]))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains("access denied")
+        || lower.contains("performance log users")
+        || lower.contains("access is denied")
+}
+#[test]
+fn access_errors() {
+    let error = "error: failed to start trace session: access denied.";
+    assert!(denied(error.as_bytes()));
+    let wide: Vec<_> = format!("\u{FEFF}{error}")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert!(denied(&wide));
+    assert!(!denied(
+        b"warning: PresentMon requires elevated privilege in order to query processes"
+    ));
+}
