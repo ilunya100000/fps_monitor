@@ -9,16 +9,16 @@ jobs:
   attach:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
-          ref: 2aab368cf1ba16f486c379c7847bb2cd606d228f
+          ref: 1be9482e9090b52662a8e811bf353d786d29cee6
           persist-credentials: false
-      - name: Verify and attach the five Windows binaries
+      - name: Verify and attach the 0.3.1 Windows binaries
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          for tag in v0.3.0 v0.2.0 v0.1.0; do
+          for tag in v0.3.1; do
             (cd "$tag" && sha256sum -c SHA256SUMS.txt)
             gh release upload "$tag" "$tag"/*.exe "$tag"/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY"
           done
