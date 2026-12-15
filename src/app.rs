@@ -1,3 +1,4 @@
+use std::os::windows::ffi::OsStrExt;
 use std::{
     collections::{HashMap, VecDeque},
     fs,
@@ -14,6 +15,7 @@ use std::{
     },
     time::*,
 };
+use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -95,6 +97,7 @@ unsafe fn label(dc: HDC, x: i32, y: i32, size: i32, c: u32, s: &str) {
 enum Event {
     Frame(u32, u64, f64),
     Sensors(String),
+    Source(u32, String),
     Stopped,
 }
 type Streams = HashMap<u64, VecDeque<(Instant, f64)>>;
@@ -112,6 +115,8 @@ struct App {
     pid: u32,
     pin: bool,
     pm: bool,
+    failure: String,
+    sources: std::collections::BTreeMap<u32, (String, Instant)>,
     values: [String; 16],
     extra: [String; 3],
     hist: VecDeque<f64>,
@@ -136,13 +141,25 @@ impl App {
                     .map(Stdio::from)
                     .unwrap_or_else(|_| Stdio::null()),
             );
-        if let Ok(mut p) = cmd.spawn() {
+        let mut p = match cmd.spawn() {
+            Ok(p) => p,
+            Err(e) => {
+                if pm {
+                    self.failure = format!("Ошибка запуска: {}", e.raw_os_error().unwrap_or(0));
+                    let _ = fs::write(self.dir.join("frames.err"), e.to_string());
+                }
+                return;
+            }
+        };
+        {
             let out = p.stdout.take().unwrap();
             self.children.push(p);
             let target = self.target.clone();
             std::thread::spawn(move || {
                 let mut stream = BufReader::new(out);
                 let mut buf = vec![];
+                let mut seen = std::collections::HashSet::new();
+                let mut reset = Instant::now();
                 while let Ok(n) = stream.read_until(b'\n', &mut buf) {
                     if n == 0 {
                         break;
@@ -150,7 +167,35 @@ impl App {
                     let line = String::from_utf8_lossy(&buf);
                     if pm {
                         let pid = target.load(Ordering::Relaxed);
-                        if let Some((chain, v)) = super::parse(&line, pid) {
+                        if reset.elapsed().as_secs() >= 1 {
+                            seen.clear();
+                            reset = Instant::now();
+                        }
+                        let Some(actual) =
+                            line.split(',').nth(1).and_then(|s| s.parse::<u32>().ok())
+                        else {
+                            buf.clear();
+                            continue;
+                        };
+                        if actual != pid && seen.contains(&actual) {
+                            buf.clear();
+                            continue;
+                        }
+                        if let Some((chain, v)) = super::parse(&line, actual) {
+                            if actual != id() && seen.len() < 128 && seen.insert(actual) {
+                                let name = line
+                                    .split(',')
+                                    .next()
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(28)
+                                    .collect();
+                                let _ = tx.try_send((Instant::now(), Event::Source(actual, name)));
+                            }
+                            if actual != pid {
+                                buf.clear();
+                                continue;
+                            }
                             if tx
                                 .send((Instant::now(), Event::Frame(pid, chain, v)))
                                 .is_err()
@@ -177,7 +222,43 @@ impl App {
             });
         }
     }
+    unsafe fn elevate(&mut self) {
+        if IsUserAnAdmin() != 0 {
+            self.status = "Уже запущено с правами".into();
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+        for k in [16, 17, 20, 24] {
+            UnregisterHotKey(self.panel, k);
+        }
+        let res = ShellExecuteW(
+            self.panel,
+            w("runas").as_ptr(),
+            path.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+        if res as usize > 32 {
+            PostQuitMessage(0)
+        } else {
+            self.status = "Перезапуск отменён".into();
+            for (i, k) in [16, 17, 20, 24].iter().enumerate() {
+                RegisterHotKey(
+                    self.panel,
+                    *k,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    VK_F8 as u32 + i as u32,
+                );
+            }
+        }
+    }
     unsafe fn tick(&mut self) {
+        self.sources.retain(|_, (_, t)| t.elapsed().as_secs() < 4);
+        let mut prompt = false;
         let mut p = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &mut p);
         if !self.pin && p != 0 && p != id() && p != self.pid {
@@ -189,7 +270,21 @@ impl App {
         }
         for (t, event) in self.rx.try_iter().take(4096) {
             match event {
-                Event::Stopped => self.pm = false,
+                Event::Source(pid, name) => {
+                    self.sources.insert(pid, (name, t));
+                }
+                Event::Stopped => {
+                    self.pm = false;
+                    let log = fs::read(self.dir.join("frames.err")).unwrap_or_default();
+                    let denied = super::denied(&log);
+                    self.failure = if denied {
+                        "Нет доступа к ETW"
+                    } else {
+                        "PresentMon остановлен · frames.err"
+                    }
+                    .into();
+                    prompt = denied && IsUserAnAdmin() == 0;
+                }
                 Event::Frame(pid, key, v) if pid == self.pid => {
                     self.pm = true;
                     if self.data.len() < 8 || self.data.contains_key(&key) {
@@ -207,6 +302,7 @@ impl App {
                 _ => (),
             }
         }
+        if prompt && MessageBoxW(self.panel,w("Windows отказала в доступе к счётчикам кадров. Перезапустить Pulse от имени администратора?").as_ptr(),w("Pulse · FPS").as_ptr(),MB_YESNO|MB_ICONQUESTION)==IDYES{self.elevate();return}
         self.data.retain(|_, q| {
             while q.front().is_some_and(|(t, _)| t.elapsed().as_secs() >= 5) {
                 q.pop_front();
@@ -243,6 +339,7 @@ impl App {
                 }
             }
         }
+        self.pm = fps > 0.;
         self.hist.push_back(fps);
         if self.hist.len() > 120 {
             self.hist.pop_front();
@@ -358,6 +455,26 @@ impl App {
         if cfg!(feature = "lite") && matches!(i, 5..=14 | 21) {
             self.status = "Lite · только FPS и RAM".into();
             InvalidateRect(self.panel, null(), 0);
+            return;
+        }
+        if i == 26 {
+            self.elevate();
+            return;
+        }
+        if i == 27 {
+            if let Some((&pid, _)) = self
+                .sources
+                .iter()
+                .find(|(p, _)| **p > self.pid)
+                .or_else(|| self.sources.iter().next())
+            {
+                self.pid = pid;
+                self.pin = true;
+                self.hist.clear();
+                self.status.clear();
+            } else {
+                self.status = "Нет активных источников".into()
+            }
             return;
         }
         let c = &mut self.cfg;
@@ -529,10 +646,16 @@ impl App {
                 &format!(
                     "PID {}   /   {}   /   {}",
                     self.pid,
-                    if self.pm {
-                        "PresentMon"
+                    if !self.failure.is_empty() {
+                        self.failure.as_str()
+                    } else if self.pm {
+                        "Захват FPS"
+                    } else if self.pid == 0 {
+                        "Откройте игру"
+                    } else if self.sources.is_empty() {
+                        "Ожидание кадров"
                     } else {
-                        "Нет кадров · проверьте права"
+                        "Смените процесс"
                     },
                     if self.hw.len() >= 4 {
                         "Датчики подключены"
@@ -627,13 +750,34 @@ impl App {
                 self.buttons.push((x, y, 154, 41, 16 + j));
             }
             label(d, 345, 539 - CUT, 14, DIM, &self.status);
+            let y = 580 - CUT;
+            for (x, b, k, text) in [
+                (
+                    20,
+                    220,
+                    26,
+                    if IsUserAnAdmin() != 0 {
+                        "Права администратора ✓"
+                    } else {
+                        "Запуск от администратора"
+                    },
+                ),
+                (248, 166, 27, "Сменить процесс"),
+            ] {
+                rect(d, x, y, b, 32, CARD);
+                label(d, x + 8, y + 5, 15, MINT, text);
+                self.buttons.push((x, y, b, 32, k));
+            }
             label(
                 d,
-                20,
-                585 - CUT,
-                15,
+                422,
+                y + 5,
+                14,
                 DIM,
-                "Ctrl + Alt + F8–F11   •   Закрепите игру, пока её окно активно.",
+                self.sources
+                    .get(&self.pid)
+                    .map(|x| x.0.as_str())
+                    .unwrap_or("Ctrl + Alt + F8–F11"),
             );
         }
         BitBlt(out, 0, 0, r.right, r.bottom, d, 0, 0, SRCCOPY);
@@ -674,9 +818,9 @@ pub unsafe fn run() {
         0,
         class.as_ptr(),
         w(if CUT > 0 {
-            "Pulse Lite 0.3"
+            "Pulse Lite 0.3.1"
         } else {
-            "Pulse Full 0.3   /   Мониторинг"
+            "Pulse Full 0.3.1   /   Мониторинг"
         })
         .as_ptr(),
         style,
@@ -761,6 +905,8 @@ pub unsafe fn run() {
         pid: 0,
         pin: false,
         pm: false,
+        failure: String::new(),
+        sources: Default::default(),
         values: Default::default(),
         extra: Default::default(),
         hist: VecDeque::new(),
