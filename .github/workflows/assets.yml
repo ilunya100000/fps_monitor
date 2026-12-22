@@ -11,14 +11,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: 1be9482e9090b52662a8e811bf353d786d29cee6
+          ref: b4631b30b313448866c5d084f6cac9a3d05a93a8
           persist-credentials: false
-      - name: Verify and attach the 0.3.1 Windows binaries
+      - name: Verify and attach the 0.4.0 Windows binaries
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          for tag in v0.3.1; do
+          for tag in v0.4.0; do
             (cd "$tag" && sha256sum -c SHA256SUMS.txt)
             gh release upload "$tag" "$tag"/*.exe "$tag"/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY"
           done
