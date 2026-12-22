@@ -159,3 +159,20 @@ fn access_errors() {
         b"warning: PresentMon requires elevated privilege in order to query processes"
     ));
 }
+
+fn bounded(x: i32, y: i32, width: i32, height: i32, area: [i32; 4]) -> (i32, i32) {
+    let [l, t, r, b] = area;
+    (
+        x.clamp(l, (r - width).max(l)),
+        y.clamp(t, (b - height).max(t)),
+    )
+}
+#[test]
+fn monitor_edges() {
+    assert_eq!(
+        bounded(-1600, 47, 300, 95, [-1920, 0, 0, 1080]),
+        (-1600, 47)
+    );
+    assert_eq!(bounded(-4, 1070, 300, 95, [-1920, 0, 0, 1080]), (-300, 985));
+    assert_eq!(bounded(0, 0, 1100, 600, [0, 0, 800, 600]), (0, 0));
+}

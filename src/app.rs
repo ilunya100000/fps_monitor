@@ -26,15 +26,15 @@ fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 const SETTINGS: &str = if cfg!(feature = "lite") {
-    "lite-settings-03"
+    "lite-settings-04"
 } else {
-    "settings-03"
+    "settings-04"
 };
 const CUT: i32 = if cfg!(feature = "lite") { 156 } else { 0 };
-const BG: u32 = 0x211912;
-const CARD: u32 = 0x34291f;
+const BG: u32 = 0x19130f;
+const CARD: u32 = 0x30261f;
 const WHITE: u32 = 0xfaf6ef;
-const MINT: u32 = 0xb5ed58;
+const MINT: u32 = 0xc9ed61;
 const DIM: u32 = 0xc7af97;
 const RED: u32 = 0x6876ff;
 const NAMES: [&str; 16] = [
@@ -94,6 +94,36 @@ unsafe fn label(dc: HDC, x: i32, y: i32, size: i32, c: u32, s: &str) {
     SelectObject(dc, old);
     DeleteObject(f);
 }
+const PALETTES: [[u32; 4]; 4] = [
+    [0x74eaff, 0xb7ed55, 0xffb56d, 0xff95cd],
+    [0xffef68, 0xffab86, 0xff93eb, 0xc4ffa9],
+    [0x88caff, 0x8790ff, 0xb977ff, 0xe29bff],
+    [0xf6f6f6, 0xe0e0e0, 0xcdcdcd, 0xbebebe],
+];
+fn group(i: usize) -> usize {
+    match i {
+        0..=4 => 0,
+        5..=8 => 2,
+        9..=14 => 1,
+        _ => 3,
+    }
+}
+unsafe fn tile(d: HDC, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    let old = SelectObject(d, GetStockObject(DC_BRUSH));
+    let pen = SelectObject(d, GetStockObject(NULL_PEN));
+    SetDCBrushColor(d, color);
+    RoundRect(d, x, y, x + w, y + h, 14, 14);
+    SelectObject(d, old);
+    SelectObject(d, pen);
+}
+unsafe fn hud_label(d: HDC, x: i32, y: i32, z: i32, color: u32, s: &str, outline: bool) {
+    if outline {
+        for (dx, dy) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
+            label(d, x + dx, y + dy, z, 0x010101, s)
+        }
+    }
+    label(d, x, y, z, color, s)
+}
 enum Event {
     Frame(u32, u64, f64),
     Sensors(String),
@@ -120,7 +150,9 @@ struct App {
     values: [String; 16],
     extra: [String; 3],
     hist: VecDeque<f64>,
-    cfg: [usize; 8],
+    cfg: [usize; 13],
+    edit: bool,
+    drag: Option<(i32, i32)>,
     log: Option<fs::File>,
     status: String,
     buttons: Vec<(i32, i32, i32, i32, usize)>,
@@ -231,7 +263,7 @@ impl App {
             return;
         };
         let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
-        for k in [16, 17, 20, 24] {
+        for k in [28, 16, 17, 20, 24] {
             UnregisterHotKey(self.panel, k);
         }
         let res = ShellExecuteW(
@@ -246,12 +278,12 @@ impl App {
             PostQuitMessage(0)
         } else {
             self.status = "Перезапуск отменён".into();
-            for (i, k) in [16, 17, 20, 24].iter().enumerate() {
+            for (i, k) in [28, 16, 17, 20, 24].iter().enumerate() {
                 RegisterHotKey(
                     self.panel,
                     *k,
                     MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                    VK_F8 as u32 + i as u32,
+                    VK_F7 as u32 + i as u32,
                 );
             }
         }
@@ -402,6 +434,42 @@ impl App {
     fn gpu(&self) -> usize {
         4 + 8 * (self.cfg[5] % ((self.hw.len().saturating_sub(4) / 8).max(1)))
     }
+    unsafe fn appearance(&self) {
+        let style = GetWindowLongW(self.hud, GWL_EXSTYLE) as u32;
+        SetWindowLongW(
+            self.hud,
+            GWL_EXSTYLE,
+            if self.edit {
+                style & !WS_EX_TRANSPARENT
+            } else {
+                style | WS_EX_TRANSPARENT
+            } as i32,
+        );
+        let clear = self.cfg[8] == 1 && !self.edit;
+        SetLayeredWindowAttributes(
+            self.hud,
+            BG,
+            if self.edit {
+                255
+            } else {
+                (self.cfg[7] * 255 / 100) as u8
+            },
+            LWA_ALPHA | if clear { LWA_COLORKEY } else { 0 },
+        );
+    }
+    fn save(&self) {
+        let _ = fs::write(
+            self.dir.join(SETTINGS),
+            self.cfg.map(|n| n.to_string()).join(" "),
+        );
+    }
+    unsafe fn shift(&mut self, x: i32, y: i32) {
+        self.cfg[2] = 6;
+        self.cfg[10] = x as u32 as usize;
+        self.cfg[11] = y as u32 as usize;
+        self.place();
+        InvalidateRect(self.panel, null(), 0);
+    }
     unsafe fn place(&self) {
         if self.cfg[1] == 0 {
             if IsWindowVisible(self.hud) != 0 {
@@ -412,21 +480,33 @@ impl App {
         let mut mi: MONITORINFO = zeroed();
         mi.cbSize = size_of_val(&mi) as _;
         GetMonitorInfoW(
-            MonitorFromWindow(
-                if self.cfg[6] == 0 {
-                    GetForegroundWindow()
-                } else {
-                    self.panel
-                },
-                2,
-            ),
+            if self.cfg[2] == 6 {
+                MonitorFromPoint(
+                    POINT {
+                        x: self.cfg[10] as i32,
+                        y: self.cfg[11] as i32,
+                    },
+                    2,
+                )
+            } else {
+                MonitorFromWindow(
+                    if self.cfg[6] == 0 {
+                        GetForegroundWindow()
+                    } else {
+                        self.panel
+                    },
+                    2,
+                )
+            },
             &mut mi,
         );
         let r = mi.rcMonitor;
         let z = self.cfg[3] as i32;
         let (rows, cols) = super::grid(self.cfg[0]);
         let b = (4 + 5 * cols as i32).max(12) * z + 16;
-        let h = 16 + (z + 9) * rows as i32 + 44 * self.cfg[4] as i32;
+        let h = 16
+            + (z + if self.cfg[12] == 1 { 4 } else { 9 }) * rows as i32
+            + 44 * self.cfg[4] as i32;
         let a = self.cfg[2];
         let x = match a % 3 {
             0 => r.left + 16,
@@ -434,6 +514,12 @@ impl App {
             _ => r.right - b - 16,
         };
         let y = if a < 3 { r.top + 16 } else { r.bottom - h - 16 };
+        let (x, y) = if a == 6 {
+            (self.cfg[10] as i32, self.cfg[11] as i32)
+        } else {
+            (x, y)
+        };
+        let (x, y) = super::bounded(x, y, b, h, [r.left, r.top, r.right, r.bottom]);
         let mut prev: RECT = zeroed();
         if IsWindowVisible(self.hud) != 0
             && GetWindowRect(self.hud, &mut prev) != 0
@@ -480,8 +566,33 @@ impl App {
         let c = &mut self.cfg;
         match i {
             0..=15 => c[0] ^= 1 << i,
-            16 => c[1] ^= 1,
-            17 => c[2] = (c[2] + 1) % 6,
+            16 => {
+                self.edit = false;
+                c[1] ^= 1
+            }
+            28 => {
+                self.edit = !self.edit;
+                c[1] = 1
+            }
+            29 => c[8] ^= 1,
+            30 => c[9] = (c[9] + 1) % 4,
+            31 => c[12] ^= 1,
+            32 => {
+                c[0] = 0xAEFF;
+                if CUT > 0 {
+                    c[0] &= 0x801f
+                }
+                c[2] = 0;
+                c[3] = 18;
+                c[4] = 0;
+                c[7] = 90;
+                c[8] = 0;
+                c[9] = 0;
+                c[12] = 0;
+                self.edit = false
+            }
+            33 => c[3] = if c[3] <= 14 { 28 } else { c[3] - 2 },
+            17 => c[2] = if c[2] == 6 { 0 } else { (c[2] + 1) % 6 },
             18 => c[3] = if c[3] >= 28 { 14 } else { c[3] + 2 },
             19 => c[4] ^= 1,
             20 => {
@@ -496,8 +607,13 @@ impl App {
                 self.pin = !self.pin && self.pid != 0
             }
             21 => c[5] = (c[5] + 1) % ((self.hw.len().saturating_sub(4) / 8).max(1)),
-            22 => c[6] ^= 1,
-            23 => c[7] = if c[7] >= 100 { 70 } else { c[7] + 10 },
+            22 => {
+                c[6] ^= 1;
+                if c[2] == 6 {
+                    c[2] = 0
+                }
+            }
+            23 => c[7] = if c[7] >= 100 { 40 } else { c[7] + 10 },
             24 => {
                 if self.log.take().is_none() {
                     let name = format!(
@@ -525,8 +641,8 @@ impl App {
         if c[0] == 0 && c[4] == 0 {
             c[0] = 1
         }
-        let _ = fs::write(self.dir.join(SETTINGS), c.map(|n| n.to_string()).join(" "));
-        SetLayeredWindowAttributes(self.hud, 0, (c[7] * 255 / 100) as u8, LWA_ALPHA);
+        self.save();
+        self.appearance();
         self.place();
         if IsIconic(self.panel) == 0 {
             InvalidateRect(self.panel, null(), 0);
@@ -584,19 +700,26 @@ impl App {
         let c = self.cfg;
         if win == self.hud {
             let z = c[3] as i32;
+            let clear = c[8] == 1 && !self.edit;
             let mut y = 7;
-            for (title, accent, fields) in super::GROUPS {
+            if self.edit {
+                rect(d, 0, 0, r.right, 3, MINT)
+            }
+            for (index, (title, _, fields)) in super::GROUPS.into_iter().enumerate() {
+                let accent = PALETTES[c[9]][index];
                 let mut col = 0;
                 for &(slot, bit, unit) in fields {
                     if c[0] & (1 << bit) == 0 {
                         continue;
                     }
                     if col == 0 {
-                        if y > 7 {
+                        if y > 7 && !clear && c[12] == 0 {
                             rect(d, 10, y - 2, r.right - 20, 1, CARD)
                         }
-                        rect(d, 0, y + 3, 3, z, accent);
-                        label(d, 12, y, z, accent, title);
+                        if !clear {
+                            rect(d, 0, y + 3, 3, z, accent);
+                        }
+                        hud_label(d, 12, y, z, accent, title, clear);
                     }
                     let value = if slot < 16 {
                         &self.values[slot]
@@ -622,163 +745,388 @@ impl App {
                     };
                     let x = (7 + 5 * col) * z;
                     SetTextAlign(d, TA_RIGHT);
-                    label(d, x, y, z, color, &value);
+                    hud_label(
+                        d,
+                        x,
+                        y,
+                        z,
+                        if color == WHITE { accent } else { color },
+                        &value,
+                        clear,
+                    );
                     SetTextAlign(d, TA_LEFT);
-                    label(d, x + 4, y + z / 3, z * 3 / 5, DIM, unit);
+                    hud_label(d, x + 4, y + z / 3, z * 3 / 5, WHITE, unit, clear);
                     col += 1;
                 }
                 if col > 0 {
-                    y += z + 9
+                    y += z + if c[12] == 1 { 4 } else { 9 }
                 }
             }
             if c[4] > 0 {
                 self.graph(d, 8, y, r.right - 16)
             }
         } else {
-            self.buttons.clear();
-            label(d, 20, 12, 29, MINT, "PULSE");
+            let mut buttons = std::mem::take(&mut self.buttons);
+            buttons.clear();
+            let palette = PALETTES[c[9]];
+            let accent = palette[1];
+            let mut button = |x, y, b, h, k, text: &str, on: bool| {
+                tile(d, x, y, b, h, if on { accent } else { CARD });
+                label(
+                    d,
+                    x + 12,
+                    y + (h - 20) / 2,
+                    15,
+                    if on { BG } else { WHITE },
+                    text,
+                );
+                buttons.push((x, y, b, h, k));
+            };
+            for (i, h) in [10, 22, 32, 17].iter().enumerate() {
+                tile(d, 22 + i as i32 * 7, 36 - h / 2, 6, *h, palette[i]);
+            }
+            label(d, 61, 13, 32, WHITE, "Pulse");
             label(
                 d,
-                135,
-                21,
+                155,
+                26,
+                14,
+                accent,
+                if CUT == 0 {
+                    "FULL   /   0.4"
+                } else {
+                    "LITE   /   0.4"
+                },
+            );
+            let state = if !self.failure.is_empty() {
+                self.failure.as_str()
+            } else if self.pm {
+                "Захват FPS"
+            } else if self.pid == 0 {
+                "Откройте игру"
+            } else if self.sources.is_empty() {
+                "Ожидание кадров"
+            } else {
+                "Смените процесс"
+            };
+            label(
+                d,
+                264,
+                25,
+                14,
+                if self.failure.is_empty() { DIM } else { RED },
+                &format!("{}   ·   PID {}", state, self.pid),
+            );
+            rect(d, 562, 0, 342, 636, 0x231c16);
+            label(d, 584, 17, 24, WHITE, "Оверлей");
+            button(
+                758,
+                15,
+                124,
+                37,
+                16,
+                if c[1] == 1 {
+                    "F8   Включён"
+                } else {
+                    "F8   Скрыт"
+                },
+                c[1] == 1,
+            );
+            tile(d, 20, 70, 522, 94, 0x29211a);
+            label(d, 36, 81, 13, palette[0], "FPS   /   60 с");
+            label(d, 34, 99, 34, WHITE, &self.values[0]);
+            for y in [91, 111, 131, 151] {
+                rect(d, 162, y, 360, 1, CARD)
+            }
+            self.graph(d, 162, 107, 360);
+            label(d, 20, 177, 18, WHITE, "Показатели");
+            label(
+                d,
+                167,
+                180,
+                14,
+                DIM,
+                "Нажмите на карточку для показа в игре",
+            );
+            let order: &[usize] = if CUT == 0 {
+                &[0, 1, 2, 3, 4, 15, 13, 14, 9, 10, 11, 12, 5, 6, 7, 8]
+            } else {
+                &[0, 1, 2, 3, 4, 15]
+            };
+            for (pos, &i) in order.iter().enumerate() {
+                let n = if CUT == 0 { 4 } else { 3 };
+                let width = 528 / n;
+                let h = if CUT == 0 { 62 } else { 125 };
+                let x = 20 + pos as i32 % n * width;
+                let y = 207 + pos as i32 / n * h;
+                let color = palette[group(i)];
+                let on = c[0] & (1 << i) != 0;
+                tile(d, x, y, width - 6, h - 6, if on { CARD } else { 0x241d18 });
+                label(d, x + 10, y + 4, 14, color, NAMES[i]);
+                tile(
+                    d,
+                    x + width - 26,
+                    y + 9,
+                    10,
+                    10,
+                    if on { color } else { 0x59493e },
+                );
+                label(
+                    d,
+                    x + 10,
+                    y + if CUT == 0 { 21 } else { 38 },
+                    if CUT == 0 { 23 } else { 31 },
+                    if self.color(i) == RED {
+                        RED
+                    } else if on {
+                        WHITE
+                    } else {
+                        DIM
+                    },
+                    &self.values[i],
+                );
+            }
+            let name = self
+                .sources
+                .get(&self.pid)
+                .map(|x| x.0.as_str())
+                .unwrap_or("Автовыбор");
+            label(
+                d,
+                20,
+                467,
                 15,
                 DIM,
-                &format!(
-                    "PID {}   /   {}   /   {}",
-                    self.pid,
-                    if !self.failure.is_empty() {
-                        self.failure.as_str()
-                    } else if self.pm {
-                        "Захват FPS"
-                    } else if self.pid == 0 {
-                        "Откройте игру"
-                    } else if self.sources.is_empty() {
-                        "Ожидание кадров"
-                    } else {
-                        "Смените процесс"
-                    },
-                    if self.hw.len() >= 4 {
-                        "Датчики подключены"
-                    } else {
-                        if cfg!(feature = "lite") {
-                            "Lite · FPS + RAM"
-                        } else {
-                            "Нет датчиков"
-                        }
-                    }
-                ),
+                &name.chars().take(28).collect::<String>(),
             );
-            self.graph(d, 20, 52, 640);
-            for pos in 0..if CUT > 0 { 6usize } else { 16usize } {
-                let i = if CUT > 0 && pos == 5 { 15 } else { pos };
-                let x = 20 + (pos % 4) as i32 * 162;
-                let y = 108 + (pos / 4) as i32 * 66;
-                rect(d, x, y, 154, 58, CARD);
-                let on = c[0] & (1 << i) != 0;
-                if on {
-                    rect(d, x, y, 3, 58, MINT)
-                }
-                label(d, x + 11, y + 4, 14, if on { WHITE } else { DIM }, NAMES[i]);
-                label(d, x + 11, y + 21, 23, self.color(i), &self.values[i]);
-                self.buttons.push((x, y, 154, 58, i));
+            button(249, 458, 146, 36, 27, "Смена процесса", false);
+            button(
+                403,
+                458,
+                139,
+                36,
+                20,
+                if self.pin {
+                    "F10   Отвязать"
+                } else {
+                    "F10   Закрепить"
+                },
+                self.pin,
+            );
+            button(
+                20,
+                504,
+                168,
+                38,
+                24,
+                if self.log.is_some() {
+                    "F11   Стоп CSV"
+                } else {
+                    "F11   Записать CSV"
+                },
+                self.log.is_some(),
+            );
+            button(197, 504, 133, 38, 25, "Папка логов", false);
+            button(
+                339,
+                504,
+                203,
+                38,
+                26,
+                if IsUserAnAdmin() != 0 {
+                    "Администратор  ✓"
+                } else {
+                    "От администратора"
+                },
+                false,
+            );
+            if CUT == 0 {
+                button(20, 553, 137, 36, 21, "Сменить GPU", false);
+                label(
+                    d,
+                    171,
+                    561,
+                    14,
+                    palette[1],
+                    &self
+                        .hw
+                        .get(self.gpu())
+                        .map(String::as_str)
+                        .unwrap_or("Ожидание датчиков")
+                        .chars()
+                        .take(43)
+                        .collect::<String>(),
+                );
+            } else {
+                label(
+                    d,
+                    20,
+                    562,
+                    15,
+                    DIM,
+                    "Lite   /   Опрос датчиков оборудования отключён",
+                )
             }
             label(
                 d,
                 20,
-                373 - if CUT > 0 { 132 } else { 0 },
-                15,
+                600,
+                14,
                 DIM,
-                "Нажмите на показатель, чтобы добавить его в оверлей или убрать.",
-            );
-            let gpu = self.hw.get(self.gpu()).map(String::as_str).unwrap_or("");
-            if CUT == 0 {
-                label(d, 20, 397, 15, WHITE, &format!("GPU   {}", gpu));
-            }
-            let opts = [
-                format!("F8   Оверлей {}", if c[1] > 0 { "вкл" } else { "выкл" }),
-                format!(
-                    "F9   {}",
-                    [
-                        "↖ Слева",
-                        "↑ Центр",
-                        "↗ Справа",
-                        "↙ Слева",
-                        "↓ Центр",
-                        "↘ Справа"
-                    ][c[2]]
-                ),
-                format!("Шрифт   {} px", c[3]),
-                format!("График   {}", if c[4] > 0 { "вкл" } else { "выкл" }),
-                if self.pin {
-                    "F10   Открепить"
+                if self.status.is_empty() {
+                    "Горячие клавиши    Ctrl + Alt + F7 … F11"
                 } else {
-                    "F10   Закрепить"
-                }
-                .into(),
-                "Сменить GPU".into(),
-                if c[6] == 0 {
+                    &self.status
+                },
+            );
+            label(d, 584, 72, 14, DIM, "РАСПОЛОЖЕНИЕ");
+            button(
+                584,
+                99,
+                298,
+                42,
+                28,
+                if self.edit {
+                    "F7    Готово   ·   закрепить оверлей"
+                } else {
+                    "F7    Переместить мышью"
+                },
+                self.edit,
+            );
+            let mut pos = zeroed();
+            GetWindowRect(self.hud, &mut pos);
+            label(
+                d,
+                584,
+                148,
+                14,
+                accent,
+                &format!(
+                    "X  {}     Y  {}     {}",
+                    pos.left,
+                    pos.top,
+                    if self.edit {
+                        "Стрелки  ·  Shift ×10"
+                    } else {
+                        "Ctrl + Alt + F7"
+                    }
+                ),
+            );
+            button(
+                584,
+                180,
+                146,
+                37,
+                17,
+                [
+                    "F9   ↖ Слева",
+                    "F9   ↑ Центр",
+                    "F9   ↗ Справа",
+                    "F9   ↙ Слева",
+                    "F9   ↓ Центр",
+                    "F9   ↘ Справа",
+                    "F9   Вручную",
+                ][c[2]],
+                false,
+            );
+            button(
+                738,
+                180,
+                144,
+                37,
+                22,
+                if c[2] == 6 {
+                    "По координатам"
+                } else if c[6] == 0 {
                     "Экран игры"
                 } else {
                     "Экран панели"
-                }
-                .into(),
-                format!("Видимость {}%", c[7]),
-                if self.log.is_some() {
-                    "F11   Стоп CSV"
-                } else {
-                    "F11   Запись CSV"
-                }
-                .into(),
-                "Открыть папку".into(),
-            ];
-            for (j, s) in opts.iter().enumerate() {
-                if CUT > 0 && j == 5 {
-                    continue;
-                }
-                let pos = if CUT > 0 && j > 5 { j - 1 } else { j };
-                let x = 20 + (pos % 4) as i32 * 162;
-                let y = 430 - CUT + (pos / 4) as i32 * 49;
-                rect(d, x, y, 154, 41, CARD);
-                label(
-                    d,
-                    x + 9,
-                    y + 10,
-                    16,
-                    if matches!(j, 0 | 8) { MINT } else { WHITE },
-                    s,
-                );
-                self.buttons.push((x, y, 154, 41, 16 + j));
-            }
-            label(d, 345, 539 - CUT, 14, DIM, &self.status);
-            let y = 580 - CUT;
-            for (x, b, k, text) in [
-                (
-                    20,
-                    220,
-                    26,
-                    if IsUserAnAdmin() != 0 {
-                        "Права администратора ✓"
-                    } else {
-                        "Запуск от администратора"
-                    },
-                ),
-                (248, 166, 27, "Сменить процесс"),
-            ] {
-                rect(d, x, y, b, 32, CARD);
-                label(d, x + 8, y + 5, 15, MINT, text);
-                self.buttons.push((x, y, b, 32, k));
-            }
-            label(
-                d,
-                422,
-                y + 5,
-                14,
-                DIM,
-                self.sources
-                    .get(&self.pid)
-                    .map(|x| x.0.as_str())
-                    .unwrap_or("Ctrl + Alt + F8–F11"),
+                },
+                false,
             );
+            label(d, 584, 240, 14, DIM, "ОФОРМЛЕНИЕ");
+            button(
+                584,
+                270,
+                298,
+                44,
+                30,
+                [
+                    "Цвета    Спектр",
+                    "Цвета    Полярное сияние",
+                    "Цвета    Закат",
+                    "Цвета    Серебро",
+                ][c[9]],
+                false,
+            );
+            for i in 0..4 {
+                tile(d, 795 + 19 * i, 285, 14, 14, palette[i as usize]);
+            }
+            button(
+                584,
+                324,
+                146,
+                40,
+                29,
+                if c[8] == 1 {
+                    "Без фона"
+                } else {
+                    "Тёмный фон"
+                },
+                c[8] == 1,
+            );
+            button(
+                738,
+                324,
+                144,
+                40,
+                23,
+                &format!("Видимость  {}%", c[7]),
+                false,
+            );
+            button(584, 374, 51, 40, 33, "  −", false);
+            label(d, 660, 382, 17, WHITE, &format!("Шрифт     {} px", c[3]));
+            button(831, 374, 51, 40, 18, "  +", false);
+            button(
+                584,
+                424,
+                146,
+                40,
+                31,
+                if c[12] == 1 {
+                    "Компактно"
+                } else {
+                    "Свободно"
+                },
+                c[12] == 1,
+            );
+            button(738, 424, 144, 40, 19, "График FPS", c[4] == 1);
+            rect(d, 584, 486, 298, 1, CARD);
+            label(d, 584, 503, 14, DIM, "Перетащите оверлей в режиме F7.");
+            label(d, 584, 524, 14, DIM, "Нажмите Enter для фиксации.");
+            button(
+                584,
+                568,
+                298,
+                42,
+                32,
+                "Сбросить оформление и позицию",
+                false,
+            );
+            drop(button);
+            self.buttons = buttons;
+            for (pos, &i) in order.iter().enumerate() {
+                let n = if CUT == 0 { 4 } else { 3 };
+                let width = 528 / n;
+                let h = if CUT == 0 { 62 } else { 125 };
+                self.buttons.push((
+                    20 + pos as i32 % n * width,
+                    207 + pos as i32 / n * h,
+                    width - 6,
+                    h - 6,
+                    i,
+                ));
+            }
         }
         BitBlt(out, 0, 0, r.right, r.bottom, d, 0, 0, SRCCOPY);
         SelectObject(d, old);
@@ -810,17 +1158,17 @@ pub unsafe fn run() {
     let mut r = RECT {
         left: 0,
         top: 0,
-        right: 680,
-        bottom: 620 - CUT,
+        right: 904,
+        bottom: 636,
     };
     AdjustWindowRect(&mut r, style, 0);
     let panel = CreateWindowExW(
         0,
         class.as_ptr(),
         w(if CUT > 0 {
-            "Pulse Lite 0.3.1"
+            "Pulse Lite 0.4.0"
         } else {
-            "Pulse Full 0.3.1   /   Мониторинг"
+            "Pulse Full 0.4.0   /   Мониторинг"
         })
         .as_ptr(),
         style,
@@ -869,17 +1217,23 @@ pub unsafe fn run() {
         );
         return;
     }
-    let mut cfg = [0xAEFF, 1, 0, 18, 0, 0, 0, 90];
+    let mut cfg = [0xAEFF, 1, 0, 18, 0, 0, 0, 90, 0, 0, 0, 0, 0];
     if let Ok(s) = fs::read_to_string(dir.join(SETTINGS)) {
         let v: Vec<usize> = s
             .split_whitespace()
             .filter_map(|x| x.parse().ok())
             .collect();
-        if v.len() == 8
-            && v[2] < 6
+        if v.len() == 13
+            && v[8] <= 1
+            && v[9] < 4
+            && v[12] <= 1
+            && v[1] <= 1
+            && v[6] <= 1
+            && v[5] < 128
+            && v[2] <= 6
             && (14..=28).contains(&v[3])
             && v[4] <= 1
-            && (70..=100).contains(&v[7])
+            && (40..=100).contains(&v[7])
         {
             cfg.copy_from_slice(&v)
         }
@@ -894,6 +1248,8 @@ pub unsafe fn run() {
     let mut app = App {
         panel,
         hud,
+        edit: false,
+        drag: None,
         dir,
         rx,
         target: Arc::new(AtomicU32::new(0)),
@@ -944,18 +1300,18 @@ pub unsafe fn run() {
     app.start(true, cmd, tx.clone(), &tmp);
     #[cfg(not(feature = "lite"))]
     app.start(false, Command::new(tmp.join("Sensors.exe")), tx, &tmp);
-    for (i, k) in [16, 17, 20, 24].iter().enumerate() {
+    for (i, k) in [28, 16, 17, 20, 24].iter().enumerate() {
         if RegisterHotKey(
             panel,
             *k,
             MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            VK_F8 as u32 + i as u32,
+            VK_F7 as u32 + i as u32,
         ) == 0
         {
             app.status = "Горячая клавиша занята".into()
         }
     }
-    SetLayeredWindowAttributes(hud, 0, (cfg[7] * 255 / 100) as u8, LWA_ALPHA);
+    app.appearance();
     ShowWindow(panel, SW_SHOW);
     SetTimer(panel, 1, 500, None);
     let mut msg: MSG = zeroed();
@@ -972,6 +1328,51 @@ pub unsafe fn run() {
                 }
                 WM_HOTKEY => {
                     app.action(msg.wParam);
+                    continue;
+                }
+                WM_LBUTTONDOWN if msg.hwnd == hud && app.edit => {
+                    app.drag = Some((msg.lParam as i32 & 65535, (msg.lParam as i32 >> 16) & 65535));
+                    SetCapture(hud);
+                    continue;
+                }
+                WM_MOUSEMOVE if app.drag.is_some() && app.edit => {
+                    if GetCapture() == hud {
+                        let mut pt = zeroed();
+                        GetCursorPos(&mut pt);
+                        let (dx, dy) = app.drag.unwrap();
+                        app.shift(pt.x - dx, pt.y - dy)
+                    } else {
+                        app.drag = None
+                    }
+                    continue;
+                }
+                WM_LBUTTONUP if msg.hwnd == hud => {
+                    app.drag = None;
+                    ReleaseCapture();
+                    app.save();
+                    continue;
+                }
+                WM_KEYDOWN if app.edit => {
+                    let mut r = zeroed();
+                    GetWindowRect(hud, &mut r);
+                    let delta = if GetKeyState(VK_SHIFT as i32) < 0 {
+                        10
+                    } else {
+                        1
+                    };
+                    match msg.wParam as u16 {
+                        VK_ESCAPE | VK_RETURN => {
+                            app.action(28);
+                            continue;
+                        }
+                        VK_UP => r.top -= delta,
+                        VK_DOWN => r.top += delta,
+                        VK_LEFT => r.left -= delta,
+                        VK_RIGHT => r.left += delta,
+                        _ => continue,
+                    }
+                    app.shift(r.left, r.top);
+                    app.save();
                     continue;
                 }
                 WM_LBUTTONUP => {
