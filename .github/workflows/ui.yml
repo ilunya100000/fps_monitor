@@ -30,8 +30,10 @@ jobs:
             try {
               Start-Sleep 4
               $p.Refresh()
-              $panel=$p.MainWindowHandle
+              $title=if ($edition -eq 'Lite') {'Pulse Lite 0.4.0'} else {'Pulse Full 0.4.0   /   Мониторинг'}
+              $panel=[Win]::FindWindow('PulseMonitorRust',$title)
               $hud=[Win]::FindWindow('PulseMonitorRust','Pulse HUD')
+              Write-Host "main=$($p.MainWindowHandle) panel=$panel hud=$hud"
               if (!$panel -or !$hud -or $p.HasExited) {throw "Launch failed $edition"}
               function Send-PanelEvent($m,$w,$l) {
                 if (![Win]::PostMessage($panel,$m,$w,$l)) { throw 'Post failed' }
@@ -40,6 +42,7 @@ jobs:
               Send-PanelEvent 0x202 0 (340*65536+620)
               [uint32]$key=0;[byte]$a=0;[uint32]$flags=0
               [Win]::GetLayeredWindowAttributes($hud,[ref]$key,[ref]$a,[ref]$flags)
+              Get-Content "$env:LOCALAPPDATA/PulseMonitor/*settings-04"
               if ($flags -ne 3) {throw "No transparency: $flags"}
               Send-PanelEvent 0x312 28 0
               if ([Win]::GetWindowLong($hud,-20) -band 32) {throw 'Edit mode failed'}
@@ -51,7 +54,7 @@ jobs:
               if ($cfg[2] -ne '6' -or $cfg[8] -ne '1') {throw 'Settings not saved'}
               Write-Host "$edition passed"
             } finally {
-              $p.CloseMainWindow()
+              [Win]::PostMessage($panel,16,0,0)
               if (!$p.WaitForExit(5000)) {$p.Kill()}
             }
           }
