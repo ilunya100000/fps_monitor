@@ -4,6 +4,12 @@ A lightweight Windows 10/11 x64 game overlay written in Rust. Pulse follows the 
 
 [Downloads](https://github.com/ilunya100000/fps_monitor/releases) · [Full](https://github.com/ilunya100000/fps_monitor/tree/full) · [Lite](https://github.com/ilunya100000/fps_monitor/tree/lite) · [Руководство](README.txt)
 
+## Moving and styling the overlay
+
+Press **Ctrl + Alt + F7** and drag the overlay to any monitor. A bright line marks edit mode. With the control panel focused, use arrow keys for one-pixel adjustments or hold Shift for ten pixels. Press Enter in the panel or repeat the shortcut to lock the overlay and restore click-through. Manual placement uses saved desktop coordinates. F9 with Ctrl + Alt returns to the six anchors.
+
+The right column offers four palettes, adjustable type from 14 to 28 px, two row densities, visibility from 40 to 100 percent, a graph toggle and a layout reset. Toggle the dark background to keep outlined text over the game. The background temporarily returns while positioning. Colored dots on the left mark selected metrics. Each edition keeps separate 0.4 settings.
+
 ## Choosing an edition
 
 | Feature | Full | Lite |
@@ -18,6 +24,7 @@ Run one executable. Use borderless windowed mode, select metrics on the dashboar
 
 | Shortcut | Action |
 | --- | --- |
+| Ctrl + Alt + F7 | Toggle placement mode |
 | Ctrl + Alt + F8 | Toggle the overlay |
 | Ctrl + Alt + F9 | Change position |
 | Ctrl + Alt + F10 | Pin or release the current process |
@@ -42,7 +49,8 @@ csc /optimize+ /platform:x64 /r:lib\LibreHardwareMonitorLib.dll /out:lib\Sensors
 ```
 
 ## History
- 
+
+* 0.4.0 introduces the two-column dashboard, free positioning, transparent mode and four palettes.
 * 0.3.1 detects ETW access denial and offers an optional Windows UAC relaunch. Use «Сменить процесс» to cycle through processes emitting frames, then Ctrl + Alt + F10 to resume foreground tracking. Check %LOCALAPPDATA%\PulseMonitor\frames.err before restarting.
 
 * 0.3.0 groups metrics into aligned FPS, GPU, CPU and RAM rows with compact units and optional graph.
