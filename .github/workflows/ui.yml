@@ -1,0 +1,57 @@
+name: Windows overlay smoke test
+on:
+  push:
+    branches: [downloads]
+    paths: ['v0.4.0/**', '.github/workflows/ui.yml']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        run: |
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Win {
+            [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,int m,int w,int l);
+            [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,string title);
+            [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h,int n);
+            [DllImport("user32.dll")] public static extern bool GetLayeredWindowAttributes(IntPtr h,out uint key,out byte alpha,out uint flags);
+          }
+          '@
+          foreach ($edition in 'Lite','Full') {
+            $p=Start-Process "$pwd/v0.4.0/Pulse-$edition-0.4.0.exe" -PassThru
+            try {
+              Start-Sleep 4
+              $p.Refresh()
+              $panel=$p.MainWindowHandle
+              $hud=[Win]::FindWindow('PulseMonitorRust','Pulse HUD')
+              if (!$panel -or !$hud -or $p.HasExited) {throw "Launch failed $edition"}
+              function Send-PanelEvent($m,$w,$l) {
+                if (![Win]::PostMessage($panel,$m,$w,$l)) { throw 'Post failed' }
+                Start-Sleep -Milliseconds 400
+              }
+              Send-PanelEvent 0x202 0 (340*65536+620)
+              [uint32]$key=0;[byte]$a=0;[uint32]$flags=0
+              [Win]::GetLayeredWindowAttributes($hud,[ref]$key,[ref]$a,[ref]$flags)
+              if ($flags -ne 3) {throw "No transparency: $flags"}
+              Send-PanelEvent 0x312 28 0
+              if ([Win]::GetWindowLong($hud,-20) -band 32) {throw 'Edit mode failed'}
+              Send-PanelEvent 0x100 39 0
+              Send-PanelEvent 0x100 13 0
+              if (!([Win]::GetWindowLong($hud,-20) -band 32)) {throw 'Click-through failed'}
+              $prefix=if ($edition -eq 'Lite') {'lite-'} else {''}
+              $cfg=(Get-Content "$env:LOCALAPPDATA/PulseMonitor/${prefix}settings-04") -split ' '
+              if ($cfg[2] -ne '6' -or $cfg[8] -ne '1') {throw 'Settings not saved'}
+              Write-Host "$edition passed"
+            } finally {
+              $p.CloseMainWindow()
+              if (!$p.WaitForExit(5000)) {$p.Kill()}
+            }
+          }
